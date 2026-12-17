@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     read_only: true
     environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env or your shell}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
     working_dir: /settings

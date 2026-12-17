@@ -9,7 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -78,11 +78,37 @@ type relay struct {
 	botURL, token string
 }
 
+func configureLogging(out io.Writer, value string) error {
+	var level slog.Level
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "info":
+		level = slog.LevelInfo
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		return errors.New("LOG_LEVEL must be debug, info, warn, or error")
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level})))
+	return nil
+}
+
+func fatal(err error) {
+	slog.Error(err.Error())
+	os.Exit(1)
+}
+
 func main() {
 	path := flag.String("config", "config/config.json", "JSON route file")
 	discover := flag.Bool("discover", false, "list chat and topic IDs from pending Telegram updates")
 	check := flag.Bool("check", false, "validate configuration offline")
 	flag.Parse()
+	if err := configureLogging(os.Stderr, os.Getenv("LOG_LEVEL")); err != nil {
+		fatal(err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	bot := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
@@ -90,21 +116,21 @@ func main() {
 	if *check {
 		data, err := os.ReadFile(*path)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 		r.config, err = readConfig(data)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
-		log.Print("configuration valid")
+		fmt.Println("configuration valid")
 		return
 	}
 	if !regexp.MustCompile("^[0-9]+:[A-Za-z0-9_-]+$").MatchString(bot) {
-		log.Fatal("set TELEGRAM_BOT_TOKEN to your BotFather token")
+		fatal(errors.New("set TELEGRAM_BOT_TOKEN to your BotFather token"))
 	}
 	if *discover {
 		if err := r.discover(ctx, os.Stdout); err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 		return
 	}
@@ -134,7 +160,7 @@ func (r relay) watch(ctx context.Context, path string) {
 		}
 	}
 	if watchErr != nil {
-		log.Printf("file notifications unavailable: %v; checking once per minute", watchErr)
+		slog.Warn("file notifications unavailable; checking once per minute", "error", watchErr)
 	}
 	// A shared filesystem may silently drop host notifications.
 	ticker := time.NewTicker(time.Minute)
@@ -154,12 +180,12 @@ reload:
 		current := r.live.Load()
 		if err != nil {
 			if err.Error() != previousError {
-				log.Printf("configuration rejected (%v), waiting for a valid edit", err)
+				slog.Error("configuration rejected; waiting for a valid edit", "error", err)
 				previousError = err.Error()
 			}
 		} else {
 			if previousError != "" {
-				log.Print("configuration valid again")
+				slog.Info("configuration valid again")
 				previousError = ""
 			}
 			if current == nil || !reflect.DeepEqual(*current, next) {
@@ -184,7 +210,7 @@ reload:
 				} else {
 					r.live.Store(&next)
 				}
-				log.Printf("configuration applied (%d topics)", len(next.Routes))
+				slog.Info("configuration applied", "topics", len(next.Routes))
 			}
 		}
 		for {
@@ -208,7 +234,7 @@ reload:
 					failures = nil
 					continue
 				}
-				log.Printf("config watcher: %v", err)
+				slog.Warn("config watcher failed", "error", err)
 				continue reload
 			case <-ticker.C:
 				continue reload
@@ -238,7 +264,7 @@ func (r relay) run(ctx, delivery context.Context, since *string) {
 		if time.Since(start) > time.Minute {
 			delay = time.Second
 		}
-		log.Printf("%v; reconnecting in %s", err, delay)
+		slog.Warn("reconnecting to ntfy", "error", err, "delay", delay)
 		if !wait(ctx, delay) {
 			return
 		}
@@ -284,14 +310,14 @@ func (r relay) stream(ctx, delivery context.Context, endpoint string, since *str
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("ntfy returned HTTP %d", resp.StatusCode)
 	}
-	log.Printf("connected to ntfy (%d topics)", len(r.Routes))
+	slog.Info("connected to ntfy", "topics", len(r.Routes))
 	scan := bufio.NewScanner(resp.Body)
 	scan.Buffer(nil, 4<<20)
 	for scan.Scan() {
 		timer.Reset(2 * time.Minute)
 		var e event
 		if json.Unmarshal(scan.Bytes(), &e) != nil {
-			log.Print("skipping malformed ntfy event")
+			slog.Warn("skipping malformed ntfy event")
 			continue
 		}
 		if e.Event != "message" || e.ID == "" || e.ID == *since {
@@ -300,17 +326,25 @@ func (r relay) stream(ctx, delivery context.Context, endpoint string, since *str
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		routes := r.live.Load().Routes
-		for i, d := range routes[e.Topic] {
-			for _, part := range split(e.text()) {
+		targets := r.live.Load().Routes[e.Topic]
+		parts := split(e.text())
+		slog.Debug("notification received", "destinations", len(targets), "parts", len(parts))
+	destinations:
+		for i, d := range targets {
+			for j, part := range parts {
 				if delivery.Err() != nil {
 					return delivery.Err()
 				}
+				slog.Debug("sending Telegram message", "destination", i+1, "thread", d.Thread != 0, "part", j+1)
 				if err := r.send(delivery, d, part); err != nil {
-					log.Printf("message %s destination %d failed: %v", e.ID, i+1, err)
-					break
+					if delivery.Err() != nil {
+						return delivery.Err()
+					}
+					slog.Error("Telegram delivery failed", "destination", i+1, "part", j+1, "error", err)
+					continue destinations
 				}
 			}
+			slog.Info("Telegram delivery succeeded", "destination", i+1, "parts", len(parts))
 		}
 		*since = e.ID
 	}

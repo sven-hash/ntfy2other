@@ -39,6 +39,21 @@ If validation fails, the relay logs the error and keeps the previous routes. If 
 
 Compose mounts only the local `./config` directory at `/settings` read-only. Changes to environment variables, including tokens, require `docker compose up -d` so Compose can recreate the container.
 
+## Logging
+
+Set `LOG_LEVEL=info` in `.env` for Compose, or export `LOG_LEVEL` in your shell for standalone use. The default is `info`. After changing the value, run `docker compose up -d` or restart the standalone process. Follow the logs with `docker compose logs -f ntfy2other`.
+
+Each level includes all rows above it.
+
+| Level | Events |
+| --- | --- |
+| `error` | Invalid configuration, startup errors and failed deliveries |
+| `warn` | Reconnects, Telegram retries, watcher issues and malformed events |
+| `info` | Configuration changes, connections and successful deliveries |
+| `debug` | Destination count, message parts and whether a thread is targeted |
+
+Destination numbers start at 1 within each route. A success is logged once all parts reach that destination. Delivery logs omit tokens, topic names, chat and thread IDs, and notification contents. The separate `-discover` command still prints IDs. Invalid log levels cause a startup error.
+
 ## Standalone setup
 
 Build with Go 1.22 or newer. Go fetches the dependencies listed in `go.mod` during the first build.

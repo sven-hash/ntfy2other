@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -65,6 +66,10 @@ func (r relay) send(ctx context.Context, d destination, text string) error {
 			return err
 		}
 		delay := max(1<<attempt, res.Parameters.RetryAfter)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Warn("retrying Telegram delivery", "retry", attempt+1, "delay", time.Duration(delay)*time.Second, "error", err)
 		if !wait(ctx, time.Duration(delay)*time.Second) {
 			return ctx.Err()
 		}

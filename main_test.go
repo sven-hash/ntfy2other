@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -19,7 +20,55 @@ func reply(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
 }
 
-func TestForward(t *testing.T) {
+func TestLogging(t *testing.T) {
+	original := slog.Default()
+	defer slog.SetDefault(original)
+	if configureLogging(io.Discard, "invalid") == nil {
+		t.Fatal("accepted invalid LOG_LEVEL")
+	}
+	for _, tc := range []struct {
+		value string
+		level slog.Level
+	}{
+		{"", slog.LevelInfo}, {"info", slog.LevelInfo}, {"DEBUG", slog.LevelDebug}, {"warn", slog.LevelWarn}, {"error", slog.LevelError},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			var out strings.Builder
+			if err := configureLogging(&out, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			checkForward(t)
+			logs := out.String()
+			for _, test := range []struct {
+				msg   string
+				level slog.Level
+				count int
+			}{
+				{"Telegram delivery failed", slog.LevelError, 1},
+				{"skipping malformed ntfy event", slog.LevelWarn, 1},
+				{"Telegram delivery succeeded", slog.LevelInfo, 2},
+				{"sending Telegram message", slog.LevelDebug, 3},
+				{"notification received", slog.LevelDebug, 1},
+			} {
+				want := test.count
+				if test.level < tc.level {
+					want = 0
+				}
+				if strings.Count(logs, test.msg) != want {
+					t.Errorf("expected %d occurrences of %q in %s", want, test.msg, logs)
+				}
+			}
+			for _, secret := range []string{"private", "bottest", "@channel", "-123", "-456", "alerts", "example.org", "Test", "Hi", "next"} {
+				if strings.Contains(logs, secret) {
+					t.Errorf("unexpected %q in logs", secret)
+				}
+			}
+		})
+	}
+}
+
+func checkForward(t *testing.T) {
+	t.Helper()
 	c, err := readConfig([]byte(`{"routes":{"alerts":[{"chat_id":"@channel"},{"chat_id":"-123"},{"chat_id":"-456","message_thread_id":42}],"other":[{"chat_id":"-789"}]}}`))
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +82,7 @@ func TestForward(t *testing.T) {
 			}
 			return reply(200, `{"event":"open"}
 {"event":"keepalive"}
+malformed
 {"event":"message","topic":"alerts","id":"previous","message":"old"}
 {"event":"message","topic":"alerts","id":"next","title":"Test","message":"Hi","attachment":{"url":"https://example.org/file"}}
 `)

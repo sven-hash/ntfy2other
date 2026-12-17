@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
-	"time"
 )
 
 func resolveBot(name string) (string, error) {
@@ -51,7 +50,6 @@ type subscription struct {
 	lastEvent atomic.Int64
 	stop      context.CancelFunc
 	done      chan struct{}
-	since     string
 }
 
 func (w *subscription) close() { w.stop(); <-w.done }
@@ -67,7 +65,7 @@ func (r relay) apply(ctx context.Context, workers map[string]*subscription, next
 	for server, c := range next {
 		w := workers[server]
 		if w == nil {
-			w = &subscription{since: fmt.Sprint(time.Now().Unix())}
+			w = &subscription{}
 			workers[server] = w
 		} else {
 			old := w.live.Load()
@@ -95,10 +93,15 @@ func (r relay) apply(ctx context.Context, workers map[string]*subscription, next
 		w.done = make(chan struct{})
 		go func() {
 			defer close(w.done)
-			worker.run(sub, ctx, &w.since)
+			worker.run(sub)
 		}()
 	}
 	if r.health != nil {
 		r.health.streams.Store(&events)
+		count := 0
+		for _, c := range next {
+			count += len(c.Routes)
+		}
+		r.health.topics.Store(int64(count))
 	}
 }

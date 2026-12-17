@@ -14,9 +14,11 @@ services:
       retries: 3
       start_period: 30s
     environment:
+      DB_PATH: ${DB_PATH:-/data/ntfy2other.db}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
     working_dir: /settings
     volumes:
       - "./config:/settings:ro"
+      - "./data:/data"

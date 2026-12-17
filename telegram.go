@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"time"
 )
@@ -57,30 +56,16 @@ func (r relay) call(ctx context.Context, method string, payload any) (result, er
 	return res, nil
 }
 
-func (r relay) send(ctx context.Context, d destination, text string) error {
+func (r relay) send(ctx context.Context, d destination, text string) (result, error) {
 	if d.Bot != "" || r.botURL == "" {
 		url, err := resolveBot(d.Bot)
 		if err != nil {
-			return err
+			return result{Code: 401}, errors.New("bot credentials unavailable")
 		}
 		r.botURL = url
 		d.Bot = ""
 	}
-	p := post{destination: d, Text: text}
-	for attempt := 0; ; attempt++ {
-		res, err := r.call(ctx, "sendMessage", p)
-		if err == nil || attempt == 3 || (res.Code != 0 && res.Code != 429 && res.Code < 500) {
-			return err
-		}
-		delay := max(1<<attempt, res.Parameters.RetryAfter)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		slog.Warn("retrying Telegram delivery", "retry", attempt+1, "delay", time.Duration(delay)*time.Second, "error", err)
-		if !wait(ctx, time.Duration(delay)*time.Second) {
-			return ctx.Err()
-		}
-	}
+	return r.call(ctx, "sendMessage", post{destination: d, Text: text})
 }
 
 func (r relay) discover(ctx context.Context, out io.Writer, bot string) error {

@@ -100,6 +100,7 @@ func readConfig(data []byte) (map[string]config, error) {
 }
 
 type relay struct {
+	db *store
 	config
 	live      *atomic.Pointer[config]
 	health    *healthStatus
@@ -139,6 +140,9 @@ func main() {
 	botName := flag.String("bot", "", "bot alias for discovery")
 	probe := flag.Bool("healthcheck", false, "check local relay health")
 	serve := flag.Bool("serve-health", false, "serve health on loopback")
+	stats := flag.Bool("stats", false, "show relay and queue statistics")
+	failed := flag.Bool("failed", false, "list failed deliveries")
+	retry := flag.Bool("retry-failed", false, "requeue failed deliveries")
 	flag.Parse()
 	if *probe {
 		if err := checkHealth(); err != nil {
@@ -178,6 +182,26 @@ func main() {
 		}
 		return
 	}
+	settings, err := loadSettings()
+	if err != nil {
+		fatal(err)
+	}
+	admin := *stats || *failed || *retry
+	r.db, err = openStore(settings, !admin)
+	if err != nil {
+		fatal(err)
+	}
+	defer r.db.close()
+	if admin {
+		if err := r.db.report(*failed, *retry); err != nil {
+			fatal(err)
+		}
+		return
+	}
+	r.health.db = r.db
+	slog.Info("database initialized", "workers", settings.workers)
+	join := r.startWorkers(ctx)
+	defer join()
 	if *serve {
 		go serveHealth(r.health)
 	}
@@ -288,12 +312,15 @@ func (r config) endpoint() string {
 	return r.Server + "/" + strings.Join(topics, ",") + "/json"
 }
 
-func (r relay) run(ctx, delivery context.Context, since *string) {
+func (r relay) run(ctx context.Context) {
 	endpoint := r.endpoint()
 	delay := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := r.stream(ctx, delivery, endpoint+"?since="+url.QueryEscape(*since), since)
+		since, err := r.db.resume(r.config)
+		if err == nil {
+			err = r.stream(ctx, endpoint+"?since="+url.QueryEscape(since))
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -309,6 +336,7 @@ func (r relay) run(ctx, delivery context.Context, since *string) {
 }
 
 type event struct {
+	Time                                    int64
 	ID, Event, Topic, Title, Message, Click string
 	Attachment                              *struct{ URL string }
 }
@@ -326,7 +354,7 @@ func (e event) text() string {
 	return strings.Join(parts, "\n")
 }
 
-func (r relay) stream(ctx, delivery context.Context, endpoint string, since *string) error {
+func (r relay) stream(ctx context.Context, endpoint string) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	timer := time.AfterFunc(2*time.Minute, cancel)
@@ -362,33 +390,23 @@ func (r relay) stream(ctx, delivery context.Context, endpoint string, since *str
 		if r.lastEvent != nil && (e.Event == "open" || e.Event == "keepalive" || e.Event == "message") {
 			r.lastEvent.Store(time.Now().Unix())
 		}
-		if e.Event != "message" || e.ID == "" || e.ID == *since {
+		if e.Event != "message" || e.ID == "" {
 			continue
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		targets := r.live.Load().Routes[e.Topic]
-		parts := split(e.text())
-		slog.Debug("notification received", "destinations", len(targets), "parts", len(parts))
-	destinations:
-		for i, d := range targets {
-			for j, part := range parts {
-				if delivery.Err() != nil {
-					return delivery.Err()
-				}
-				slog.Debug("sending Telegram message", "destination", i+1, "thread", d.Thread != 0, "part", j+1)
-				if err := r.send(delivery, d, part); err != nil {
-					if delivery.Err() != nil {
-						return delivery.Err()
-					}
-					slog.Error("Telegram delivery failed", "destination", i+1, "part", j+1, "error", err)
-					continue destinations
-				}
-			}
-			slog.Info("Telegram delivery succeeded", "destination", i+1, "parts", len(parts))
+		added, err := r.db.enqueue(r.Server, e, targets)
+		if err != nil {
+			return fmt.Errorf("storing notification: %w", err)
 		}
-		*since = e.ID
+		if added {
+			slog.Debug("notification received", "destinations", len(targets))
+			slog.Info("notification queued", "destinations", len(targets))
+		} else {
+			slog.Debug("duplicate or old notification skipped")
+		}
 	}
 	if scan.Err() != nil {
 		return errors.New("ntfy stream read failed or timed out")

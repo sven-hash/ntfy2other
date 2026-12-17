@@ -7,9 +7,12 @@ Forward live [ntfy](https://docs.ntfy.sh/subscribe/api/) notifications to Telegr
 With Docker running and Compose 2.24 or newer, create your local files once.
 
 ```sh
+mkdir -p data
 cp -n .env.example .env
 cp -n config/config.example.json config/config.json
 ```
+
+**Upgrading an existing installation** — create `./data` before running `docker compose up -d --build`. On Linux, if the directory belongs to a different user, run `sudo chown 1000:1000 ./data` and `sudo chmod 700 ./data` for this dedicated directory. Keep your existing configuration and tokens. The first run starts at the current time because earlier releases kept no durable cursor.
 
 Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. For the default tokens and log level, shell variables take precedence over `.env`. Compose passes the entire project `.env` file to the relay, so keep unrelated secrets elsewhere.
 
@@ -31,13 +34,13 @@ Press Ctrl-C to leave the logs. The relay keeps running and restarts automatical
 
 ### Live configuration
 
-Save edits to `config/config.json`. The relay watches the parent directory for file changes, including saves that replace the file. It logs `configuration applied` when routes change. No Docker command is needed. Running `docker compose up -d` again is fine. Destination changes apply to the next notification. Changing the server or ntfy topic list reconnects the subscription after the current delivery finishes.
+Save edits to `config/config.json`. The relay watches the parent directory for file changes, including saves that replace the file. It logs `configuration applied` when routes change. No Docker command is needed. Running `docker compose up -d` again is fine. Destination changes apply to the next notification. Changing a server or topic list reconnects the affected subscription. Already queued messages keep the original destinations and bot aliases, even if a route is removed.
 
 [fsnotify](https://github.com/fsnotify/fsnotify) uses inotify on Linux (including Linux containers) and kqueue on native macOS. A once-per-minute check catches missed notifications on shared filesystems such as Docker Desktop bind mounts.
 
 If validation fails, the relay logs the error and keeps the previous routes. If there are no valid routes yet, it waits for a valid file. The relay checks syntax, route structure and referenced environment variables before applying edits. Telegram permissions and ntfy access are checked by the services at runtime.
 
-Compose mounts only the local `./config` directory at `/settings` read-only. Changes to environment variables, including tokens, require `docker compose up -d` so Compose can recreate the container.
+Compose mounts `./config` read-only at `/settings` and `./data` read-write at `/data`. Changes to environment variables, including tokens, require `docker compose up -d` so Compose can recreate the container.
 
 ## Logging
 
@@ -52,11 +55,11 @@ Each level includes all rows above it.
 | `info` | Configuration changes, connections and successful deliveries |
 | `debug` | Destination count, message parts and whether a thread is targeted |
 
-Destination numbers start at 1 within each route. A success is logged once all parts reach that destination. Delivery logs omit tokens, topic names, chat and thread IDs, and notification contents. The separate `-discover` command still prints IDs. Invalid log levels cause a startup error.
+Job numbers identify individual queued parts. A success is logged once all parts reach that destination. Delivery logs omit tokens, topic names, chat and thread IDs, and notification contents. The separate `-discover` command still prints IDs. Invalid log levels cause a startup error.
 
 ## Standalone setup
 
-Build with Go 1.22 or newer. Go fetches the dependencies listed in `go.mod` during the first build.
+Build on Linux or macOS with Go 1.22 or newer, CGO enabled and a C compiler. SQLite is bundled in the Go driver. Go fetches the dependencies listed in `go.mod` during the first build.
 
 ```sh
 go build -o ntfy2other .
@@ -107,7 +110,7 @@ Each key is an ntfy topic. Every entry in its list receives a copy. Set [message
 
 ### Multiple servers and bots
 
-Keep the single-server format above or use a `servers` array. Each HTTPS server gets its own stream, retry timer and in-memory cursor. The same topic name on two servers can have different routes.
+Keep the single-server format above or use a `servers` array. Each HTTPS server gets its own stream, retry timer and persistent per-topic cursors. The same topic name on two servers can have different routes.
 
 ```json
 {
@@ -149,7 +152,7 @@ NTFY_TOKEN_OFFICE=office-ntfy-token
 
 ### Docker healthcheck
 
-Run `docker compose ps` to see health. Every 30 seconds Compose runs `/ntfy2other -healthcheck` against a loopback-only endpoint inside the container. A valid configuration and a recent open, keepalive or message event on every stream are required. A disconnected stream, two minutes without events or an invalid edit fails the probe. The last valid routes continue running after a bad edit.
+Run `docker compose ps` to see health. Every 30 seconds Compose runs `/ntfy2other -healthcheck` against a loopback-only endpoint inside the container. The probe checks a database write, a heartbeat from every delivery worker within the last minute, a valid configuration and recent open, keepalive or message events on all streams. A disconnected stream, two minutes without events or an invalid edit fails the probe. The last valid routes continue running after a bad edit.
 
 After a 30-second startup grace period, three consecutive failures mark the container unhealthy. The check does not post to Telegram or verify posting permissions. The relay reconnects independently. The health status alone does not trigger a container restart.
 
@@ -171,8 +174,31 @@ For a protected topic include a bearer token with publish permission. Confirm de
 ## Delivery behavior
 
 - Plain text includes the source topic, title, body, click URL and attachment URL when present. Files are linked. Long messages are split. Telegram link previews are enabled by default for eligible URLs.
-- The relay starts from the current time. During reconnects it requests cached events since the last processed ID. Restarting clears this cursor. Uncached or expired notifications can be missed.
-- Sends are sequential within each server. Network errors, rate limits and server failures get up to three retries. A slow destination can delay others. A failed delivery is logged and skipped, and an ambiguous timeout can produce duplicates. There is no persistent queue.
+- The relay saves each event, all its delivery parts and the subscription cursor in one SQLite transaction. If that fails, the stream reconnects from committed progress. Single-topic streams resume by message ID. Combined streams replay from just before the earliest topic timestamp. Only cached events can be recovered from ntfy.
+- A unique server, topic and message ID prevents duplicate queue entries during replay. Identical text with different IDs is treated as separate notifications. Delivery is tracked per bot alias, chat, thread and part. A crash or timeout after Telegram accepts a send but before local confirmation can still cause a duplicate.
+- Workers send in order per bot, chat and thread. Network failures, timeouts, HTTP 429 and server failures retry after 5, 15, 30, 60, 300 and then 900 seconds, respecting longer Telegram retry delays. Pending parts survive restarts and have no retry limit. Permanent client errors mark the remaining parts of that delivery failed and let later messages proceed.
 - Telegram HTTP 400 can indicate an invalid chat or thread ID. For 403 check bot membership and posting permissions. For ntfy 401 or 403 check topic read access.
+
+## Queue management
+
+Run these against the running container. For standalone use, replace `docker compose exec ntfy2other /ntfy2other` with `./ntfy2other` from the same directory as the relay.
+
+```sh
+docker compose exec ntfy2other /ntfy2other -stats
+docker compose exec ntfy2other /ntfy2other -failed
+docker compose exec ntfy2other /ntfy2other -retry-failed
+```
+
+Statistics count message parts. Server counts refresh every 15 seconds. The failed list includes chat IDs and bot aliases, but omits message bodies. After fixing the cause, `-retry-failed` requeues **all** failed parts for their original destinations. Workers pick them up within 15 seconds when idle. Editing a route cannot correct a destination already in the queue.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `DB_PATH` | `/data/ntfy2other.db` in Docker, `data/ntfy2other.db` standalone | SQLite file on local writable storage |
+| `DELIVERY_WORKERS` | `4` | Concurrent workers, from 1 to 64 |
+| `RETRY_MAX_DELAY` | `15m` | Cap for automatic backoff, excluding Telegram's requested wait |
+| `DEDUP_RETENTION_DAYS` | `7` | Retain completed message identifiers for replay protection |
+| `FAILED_RETENTION_DAYS` | `30` | Keep failed parts available for manual retry |
+
+One relay process owns each database. Schema initialization and interrupted delivery recovery happen on startup. Cleanup runs at startup and hourly. Successful parts have their body cleared on confirmation. Pending and failed parts include plaintext notification contents and destination IDs. Bot credentials come from the environment. Protect the data directory, monitor disk space during long outages and back up the whole directory with the relay stopped. Removing the database loses pending deliveries, recovery cursors and deduplication history.
 
 Run `go test ./...` for offline tests and `go vet ./...` for static checks.

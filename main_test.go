@@ -84,7 +84,6 @@ func checkForward(t *testing.T) {
 			return reply(200, `{"event":"open"}
 {"event":"keepalive"}
 malformed
-{"event":"message","topic":"alerts","id":"previous","message":"old"}
 {"event":"message","topic":"alerts","id":"next","title":"Test","message":"Hi","attachment":{"url":"https://example.org/file"}}
 `)
 		}
@@ -101,12 +100,24 @@ malformed
 		}
 		return reply(200, `{"ok":true}`)
 	})}
-	since := "previous"
+	r.db = testStore(t)
+	if _, err := r.db.resume(c); err != nil {
+		t.Fatal(err)
+	}
 	r.live = new(atomic.Pointer[config])
 	r.live.Store(&c)
-	r.stream(context.Background(), context.Background(), c.Server+"/alerts,other/json", &since)
-	if since != "next" || len(sent) != 3 {
-		t.Fatalf("cursor %s, posts %v", since, sent)
+	r.stream(context.Background(), c.Server+"/alerts,other/json")
+	for range 3 {
+		j, _, err := r.db.claim(time.Now().Unix())
+		if err != nil || j.id == 0 {
+			t.Fatal("claim", err)
+		}
+		if err = r.deliver(context.Background(), j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 3 {
+		t.Fatal("posts", sent)
 	}
 	for i, want := range []string{"@channel", "-123", "-456"} {
 		if sent[i]["chat_id"] != want || sent[i]["text"] != "[alerts]\nTest\nHi\nhttps://example.org/file" {
@@ -189,6 +200,9 @@ func TestReload(t *testing.T) {
 		sent <- p
 		return reply(200, `{"ok":true}`)
 	})}}
+	r.db = testStore(t)
+	join := r.startWorkers(ctx)
+	defer join()
 	done := make(chan struct{})
 	go func() { defer close(done); r.watch(ctx, path) }()
 	defer func() { cancel(); <-done }()
@@ -229,7 +243,7 @@ func TestReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := nextStream()
-	if req.URL.Path != "/b/json" || req.URL.Query().Get("since") != "second" {
+	if req.URL.Path != "/b/json" || req.URL.Query().Get("since") == "" || req.URL.Query().Get("since") == "second" {
 		t.Fatal(req.URL)
 	}
 }

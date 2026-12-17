@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sync/atomic"
@@ -10,11 +11,25 @@ import (
 const healthAddr = "127.0.0.1:8099"
 
 type healthStatus struct {
+	db      *store
+	topics  atomic.Int64
 	valid   atomic.Bool
 	streams atomic.Pointer[[]*atomic.Int64]
 }
 
 func (h *healthStatus) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if h.db != nil {
+		for i := range h.db.beats {
+			if h.db.beats[i].Load() < time.Now().Unix()-60 {
+				http.Error(w, "stalled delivery worker", 503)
+				return
+			}
+		}
+		if err := h.record(req.Context()); err != nil {
+			http.Error(w, "database unavailable", 503)
+			return
+		}
+	}
 	streams := h.streams.Load()
 	if !h.valid.Load() || streams == nil || len(*streams) == 0 {
 		http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
@@ -43,7 +58,22 @@ func checkHealth() error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		return errors.New("invalid configuration or unavailable ntfy stream")
+		return errors.New("relay unhealthy")
 	}
 	return nil
+}
+
+func (h *healthStatus) record(ctx context.Context) error {
+	now := time.Now().Unix()
+	total, connected := 0, 0
+	if streams := h.streams.Load(); streams != nil {
+		total = len(*streams)
+		for _, v := range *streams {
+			if v.Load() > now-120 {
+				connected++
+			}
+		}
+	}
+	_, err := h.db.ExecContext(ctx, "UPDATE runtime SET servers=?,topics=?,connected=?,heartbeat=? WHERE id=1", total, h.topics.Load(), connected, now)
+	return err
 }

@@ -5,3 +5,5 @@
 !go.sum
 !subscriptions.go
 !health.go
+!store.go
+!delivery.go

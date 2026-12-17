@@ -25,8 +25,12 @@ func TestMultipleServers(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	workers := map[string]*subscription{}
+	var join func()
 	defer func() {
 		cancel()
+		if join != nil {
+			join()
+		}
 		for _, w := range workers {
 			w.close()
 		}
@@ -73,6 +77,8 @@ func TestMultipleServers(t *testing.T) {
 		}
 	}
 	status(503)
+	r.db = testStore(t)
+	join = r.startWorkers(ctx)
 	r.apply(ctx, workers, configs)
 	h.valid.Store(true)
 	expected := map[string]bool{"/bot111:default/sendMessage-1[alerts]\na.test": true, "/bot222:ops/sendMessage-2[alerts]\nb.test": true}

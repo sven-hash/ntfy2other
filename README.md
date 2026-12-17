@@ -2,19 +2,54 @@
 
 Forward live [ntfy](https://docs.ntfy.sh/subscribe/api/) notifications to Telegram channels, groups and individual forum topics. Runs as one process with outbound HTTPS connections. No public web server required.
 
-## Docker Compose
+## Fast start
 
-With Docker Compose installed and Docker running, create your local files once.
+Forward one ntfy topic to a public Telegram channel with Docker Compose. For a private channel, group or forum topic, [find the destination ID](#find-destinations) and use it in place of the channel username.
+
+**1. Prepare the project** with Docker running.
 
 ```sh
+git clone https://github.com/sven-hash/ntfy2other.git
+cd ntfy2other
 mkdir -p data
 cp -n .env.example .env
 cp -n config/config.example.json config/config.json
 ```
 
+On Linux, the container runs as UID 1000 and needs write access to `data/`. If your user has a different UID, run `sudo chown 1000:1000 data`.
+
+**2. Connect Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) and add it as a channel administrator with **Post Messages** enabled. Paste the bot token into `TELEGRAM_BOT_TOKEN` in `.env`.
+
+**3. Set the route.** Replace the contents of `config/config.json` with the following example. Change `your-ntfy-topic` to your topic on ntfy.sh and `@your_channel` to your channel username.
+
+```json
+{
+  "routes": {
+    "your-ntfy-topic": [{ "chat_id": "@your_channel" }]
+  }
+}
+```
+
+**4. Start the relay and verify delivery.**
+
+```sh
+docker compose up -d --build
+docker compose logs -f ntfy2other
+```
+
+Wait for `connected to ntfy`, then press Ctrl-C to leave the logs. The relay keeps running. If you control the topic, replace the topic name below and send a test. Otherwise, wait for the next notification.
+
+```sh
+curl -fsS -d "Relay test" https://ntfy.sh/your-ntfy-topic
+```
+
+Check that the message appears in your Telegram channel. You can now [edit routes while the relay runs](#live-configuration).
+
+## Docker Compose
+
 **Upgrading an existing installation** — create `./data` before running `docker compose up -d --build`. On Linux, if the directory belongs to a different user, run `sudo chown 1000:1000 ./data` and `sudo chmod 700 ./data` for this dedicated directory. Keep your existing configuration and tokens. The first run starts at the current time because earlier releases kept no durable cursor.
 
-Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. Compose requires the project `.env` file. Set values there directly. Exported shell variables do not override literal values in this file. Compose passes the entire project `.env` file to the relay, so keep unrelated secrets elsewhere.
+Set `NTFY_TOKEN` only for protected topics. Compose requires the project `.env` file. Set values there directly. Exported shell variables do not override literal values in this file. Compose passes the entire project `.env` file to the relay, so keep unrelated secrets elsewhere.
 
 To find IDs, send a command in the target topic or post in the channel, then run
 

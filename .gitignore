@@ -2,7 +2,8 @@
 .env
 .env.*
 !/.env.example
-/config/
+/config/*
+!/config/config.example.json
 /config.json
 /config.json.*
 /secrets/

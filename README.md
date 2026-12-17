@@ -8,8 +8,7 @@ With Docker running, create your local files once.
 
 ```sh
 cp -n .env.example .env
-mkdir -p config
-cp -n config.example.json config/config.json
+cp -n config/config.example.json config/config.json
 ```
 
 Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. Shell variables take precedence over `.env`.
@@ -20,7 +19,7 @@ To find IDs, send a command in the target topic or post in the channel, then run
 docker compose run --rm --build ntfy2other -discover
 ```
 
-Edit `config/config.json` using [the route examples](#configure-routes). Ensure the container user (UID 65532) can read the file. Validate and start the relay with
+Edit `config/config.json` using [the route examples](#configure-routes). Compose runs the relay as UID 1000 and GID 1000. Give that user read and execute access to the directory and read access to the file. Validate and start the relay with
 
 ```sh
 docker compose run --rm --build ntfy2other -check
@@ -46,8 +45,7 @@ Build with Go 1.22 or newer. Go fetches the dependencies listed in `go.mod` duri
 
 ```sh
 go build -o ntfy2other .
-mkdir -p config
-cp -n config.example.json config/config.json
+cp -n config/config.example.json config/config.json
 ```
 
 Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Give the bot permission to post as an administrator in channels and permission to send messages in groups. For a forum topic, add it to the parent supergroup.

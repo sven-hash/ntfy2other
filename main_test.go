@@ -69,10 +69,11 @@ func TestLogging(t *testing.T) {
 
 func checkForward(t *testing.T) {
 	t.Helper()
-	c, err := readConfig([]byte(`{"routes":{"alerts":[{"chat_id":"@channel"},{"chat_id":"-123"},{"chat_id":"-456","message_thread_id":42}],"other":[{"chat_id":"-789"}]}}`))
+	configs, err := readConfig([]byte(`{"routes":{"alerts":[{"chat_id":"@channel"},{"chat_id":"-123"},{"chat_id":"-456","message_thread_id":42}],"other":[{"chat_id":"-789"}]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
+	c := configs["https://ntfy.sh"]
 	var sent []map[string]any
 	r := relay{config: c, token: "private", botURL: "https://api.telegram.org/bottest/"}
 	r.client = &http.Client{Transport: transport(func(req *http.Request) *http.Response {
@@ -144,7 +145,7 @@ func TestDiscover(t *testing.T) {
 		return reply(200, `{"ok":true,"result":[{"message":{"chat":{"id":-123},"message_thread_id":42}},{"channel_post":{"chat":{"id":-456}}}]}`)
 	})}}
 	var out strings.Builder
-	if err := r.discover(context.Background(), &out); err != nil {
+	if err := r.discover(context.Background(), &out, ""); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != `{"chat_id":"-123","message_thread_id":42}

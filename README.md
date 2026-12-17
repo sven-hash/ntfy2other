@@ -4,14 +4,14 @@ Forward live [ntfy](https://docs.ntfy.sh/subscribe/api/) notifications to Telegr
 
 ## Docker Compose
 
-With Docker running, create your local files once.
+With Docker running and Compose 2.24 or newer, create your local files once.
 
 ```sh
 cp -n .env.example .env
 cp -n config/config.example.json config/config.json
 ```
 
-Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. Shell variables take precedence over `.env`.
+Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. For the default tokens and log level, shell variables take precedence over `.env`. Compose passes the entire project `.env` file to the relay, so keep unrelated secrets elsewhere.
 
 To find IDs, send a command in the target topic or post in the channel, then run
 
@@ -35,7 +35,7 @@ Save edits to `config/config.json`. The relay watches the parent directory for f
 
 [fsnotify](https://github.com/fsnotify/fsnotify) uses inotify on Linux (including Linux containers) and kqueue on native macOS. A once-per-minute check catches missed notifications on shared filesystems such as Docker Desktop bind mounts.
 
-If validation fails, the relay logs the error and keeps the previous routes. If there are no valid routes yet, it waits for a valid file. Validation checks syntax and route structure only. Telegram permissions and ntfy access are checked by the services at runtime.
+If validation fails, the relay logs the error and keeps the previous routes. If there are no valid routes yet, it waits for a valid file. The relay checks syntax, route structure and referenced environment variables before applying edits. Telegram permissions and ntfy access are checked by the services at runtime.
 
 Compose mounts only the local `./config` directory at `/settings` read-only. Changes to environment variables, including tokens, require `docker compose up -d` so Compose can recreate the container.
 
@@ -105,6 +105,54 @@ Edit `config/config.json`. Replace the example names and IDs. Remove any unused 
 
 Each key is an ntfy topic. Every entry in its list receives a copy. Set [message_thread_id](https://core.telegram.org/bots/api#sendmessage) to target a forum topic within the specified group. Omit it for ordinary groups, the default thread or channel posts. A channel's linked discussion group has its own chat ID.
 
+### Multiple servers and bots
+
+Keep the single-server format above or use a `servers` array. Each HTTPS server gets its own stream, retry timer and in-memory cursor. The same topic name on two servers can have different routes.
+
+```json
+{
+  "servers": [
+    {
+      "server": "https://ntfy.sh",
+      "routes": {
+        "alerts": [
+          { "chat_id": "@your_channel" },
+          { "chat_id": "-1001234567890", "bot": "OPS" }
+        ]
+      }
+    },
+    {
+      "server": "https://ntfy.example.org",
+      "token": "OFFICE",
+      "routes": {
+        "alerts": [
+          { "chat_id": "-1009876543210", "message_thread_id": 42, "bot": "OPS" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Set the following in `.env` for Compose or export them for standalone use. Replace the placeholders with real credentials.
+
+```dotenv
+TELEGRAM_BOT_TOKEN=default-bot-token
+TELEGRAM_BOT_TOKEN_OPS=operations-bot-token
+NTFY_TOKEN_OFFICE=office-ntfy-token
+```
+
+- A destination without `bot` uses `TELEGRAM_BOT_TOKEN`. You can omit the default token if every destination names a bot. Named bots also work with a single server.
+- Use uppercase aliases starting with a letter, followed by letters, digits or underscores. Keep tokens out of JSON. To discover IDs with the second bot, run `docker compose run --rm ntfy2other -discover -bot OPS`.
+- In the array, omitting `token` selects anonymous access. The original single-server format still uses `NTFY_TOKEN` by default. When migrating a protected server to the array, give it a named token.
+- After changing credentials run `docker compose up -d`. Changes to routes using existing credentials reload automatically.
+
+### Docker healthcheck
+
+Run `docker compose ps` to see health. Every 30 seconds Compose runs `/ntfy2other -healthcheck` against a loopback-only endpoint inside the container. A valid configuration and a recent open, keepalive or message event on every stream are required. A disconnected stream, two minutes without events or an invalid edit fails the probe. The last valid routes continue running after a bad edit.
+
+After a 30-second startup grace period, three consecutive failures mark the container unhealthy. The check does not post to Telegram or verify posting permissions. The relay reconnects independently. The health status alone does not trigger a container restart.
+
 ## Run and verify
 
 ```sh
@@ -112,7 +160,7 @@ Each key is an ntfy topic. Every entry in its list receives a copy. Set [message
 ./ntfy2other
 ```
 
-The check validates the local file only. After the connection log appears, publish a test from another terminal using your own configured topic.
+The offline check validates the file and named credentials. You can check the single-server example without setting a default bot token. After the connection log appears, publish a test from another terminal using your own configured topic.
 
 ```sh
 curl -fsS -H 'Title: Relay test' -d 'Hello from ntfy' https://ntfy.sh/REPLACE_WITH_YOUR_TOPIC
@@ -122,9 +170,9 @@ For a protected topic include a bearer token with publish permission. Confirm de
 
 ## Delivery behavior
 
-- Plain text includes the source topic, title, body, click URL and attachment URL when present. Files are linked. Long messages are split and link previews disabled.
+- Plain text includes the source topic, title, body, click URL and attachment URL when present. Files are linked. Long messages are split. Telegram link previews are enabled by default for eligible URLs.
 - The relay starts from the current time. During reconnects it requests cached events since the last processed ID. Restarting clears this cursor. Uncached or expired notifications can be missed.
-- Sends are sequential. Network errors, rate limits and server failures get up to three retries. A slow destination can delay others. A failed delivery is logged and skipped, and an ambiguous timeout can produce duplicates. There is no persistent queue.
+- Sends are sequential within each server. Network errors, rate limits and server failures get up to three retries. A slow destination can delay others. A failed delivery is logged and skipped, and an ambiguous timeout can produce duplicates. There is no persistent queue.
 - Telegram HTTP 400 can indicate an invalid chat or thread ID. For 403 check bot membership and posting permissions. For ntfy 401 or 403 check topic read access.
 
 Run `go test ./...` for offline tests and `go vet ./...` for static checks.

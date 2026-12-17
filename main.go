@@ -27,53 +27,84 @@ import (
 )
 
 type destination struct {
+	Bot    string `json:"bot,omitempty"`
 	Chat   string `json:"chat_id"`
 	Thread int64  `json:"message_thread_id,omitempty"`
 }
 
 type config struct {
+	legacy bool
+	Token  string                   `json:"token,omitempty"`
 	Server string                   `json:"server"`
 	Routes map[string][]destination `json:"routes"`
 }
 
-func readConfig(data []byte) (config, error) {
-	c := config{Server: "https://ntfy.sh"}
+var aliasRE = regexp.MustCompile("^[A-Z][A-Z0-9_]*$")
+var botRE = regexp.MustCompile("^[0-9]+:[A-Za-z0-9_-]+$")
+
+func readConfig(data []byte) (map[string]config, error) {
+	var doc struct {
+		config
+		Servers []config `json:"servers"`
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
-		return c, err
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
 	}
 	if dec.Decode(new(any)) != io.EOF {
-		return c, errors.New("expected one JSON object")
+		return nil, errors.New("expected one JSON object")
 	}
-	c.Server = strings.TrimRight(strings.TrimSpace(c.Server), "/")
-	u, err := url.Parse(c.Server)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
-		return c, errors.New("server must be an HTTPS base URL")
-	}
-	if len(c.Routes) == 0 {
-		return c, errors.New("configure at least one route")
-	}
-	topicRE := regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
-	chatRE := regexp.MustCompile("^(-?[1-9][0-9]*|@[a-zA-Z0-9_]+)$")
-	for topic, targets := range c.Routes {
-		if !topicRE.MatchString(topic) || len(targets) == 0 {
-			return c, errors.New("each route needs a valid ntfy topic and at least one destination")
+	if doc.Servers == nil {
+		if doc.Server == "" {
+			doc.Server = "https://ntfy.sh"
 		}
-		seen := map[destination]bool{}
-		for _, d := range targets {
-			if !chatRE.MatchString(d.Chat) || d.Thread < 0 || seen[d] {
-				return c, errors.New("invalid or duplicate Telegram destination in route")
+		doc.legacy = true
+		doc.Servers = []config{doc.config}
+	} else if len(doc.Servers) == 0 || doc.Server != "" || doc.Routes != nil || doc.Token != "" {
+		return nil, errors.New("use either a nonempty servers array or top-level routes")
+	}
+	configs := make(map[string]config)
+	for _, c := range doc.Servers {
+		c.Server = strings.TrimRight(strings.TrimSpace(c.Server), "/")
+		u, err := url.Parse(c.Server)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+			return nil, errors.New("server must be an HTTPS base URL")
+		}
+		if _, exists := configs[c.Server]; exists {
+			return nil, errors.New("duplicate ntfy server")
+		}
+		if c.Token != "" && !aliasRE.MatchString(c.Token) {
+			return nil, errors.New("invalid ntfy token alias")
+		}
+		if len(c.Routes) == 0 {
+			return nil, errors.New("configure at least one route")
+		}
+		topicRE := regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
+		chatRE := regexp.MustCompile("^(-?[1-9][0-9]*|@[a-zA-Z0-9_]+)$")
+		for topic, targets := range c.Routes {
+			if !topicRE.MatchString(topic) || len(targets) == 0 {
+				return nil, errors.New("each route needs a valid ntfy topic and at least one destination")
 			}
-			seen[d] = true
+			seen := map[destination]bool{}
+			for _, d := range targets {
+				if (d.Bot != "" && !aliasRE.MatchString(d.Bot)) || !chatRE.MatchString(d.Chat) || d.Thread < 0 || seen[d] {
+					return nil, errors.New("invalid or duplicate Telegram destination in route")
+				}
+				seen[d] = true
+			}
 		}
+		configs[c.Server] = c
 	}
-	return c, nil
+	return configs, nil
 }
 
 type relay struct {
 	config
-	live          *atomic.Pointer[config]
+	live      *atomic.Pointer[config]
+	health    *healthStatus
+	lastEvent *atomic.Int64
+
 	client        *http.Client
 	botURL, token string
 }
@@ -105,34 +136,50 @@ func main() {
 	path := flag.String("config", "config/config.json", "JSON route file")
 	discover := flag.Bool("discover", false, "list chat and topic IDs from pending Telegram updates")
 	check := flag.Bool("check", false, "validate configuration offline")
+	botName := flag.String("bot", "", "bot alias for discovery")
+	probe := flag.Bool("healthcheck", false, "check local relay health")
+	serve := flag.Bool("serve-health", false, "serve health on loopback")
 	flag.Parse()
+	if *probe {
+		if err := checkHealth(); err != nil {
+			fatal(err)
+		}
+		return
+	}
 	if err := configureLogging(os.Stderr, os.Getenv("LOG_LEVEL")); err != nil {
 		fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	bot := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
-	r := relay{client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, botURL: "https://api.telegram.org/bot" + bot + "/", token: strings.TrimSpace(os.Getenv("NTFY_TOKEN"))}
+	r := relay{client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, health: new(healthStatus)}
 	if *check {
 		data, err := os.ReadFile(*path)
 		if err != nil {
 			fatal(err)
 		}
-		r.config, err = readConfig(data)
+		configs, err := readConfig(data)
+		if err == nil {
+			err = r.resolve(configs, true)
+		}
 		if err != nil {
 			fatal(err)
 		}
 		fmt.Println("configuration valid")
 		return
 	}
-	if !regexp.MustCompile("^[0-9]+:[A-Za-z0-9_-]+$").MatchString(bot) {
-		fatal(errors.New("set TELEGRAM_BOT_TOKEN to your BotFather token"))
-	}
 	if *discover {
-		if err := r.discover(ctx, os.Stdout); err != nil {
+		var err error
+		r.botURL, err = resolveBot(*botName)
+		if err != nil {
+			fatal(err)
+		}
+		if err := r.discover(ctx, os.Stdout, *botName); err != nil {
 			fatal(err)
 		}
 		return
+	}
+	if *serve {
+		go serveHealth(r.health)
 	}
 	r.watch(ctx, *path)
 }
@@ -165,20 +212,28 @@ func (r relay) watch(ctx context.Context, path string) {
 	// A shared filesystem may silently drop host notifications.
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	r.live = new(atomic.Pointer[config])
-	var stop context.CancelFunc
-	var done chan struct{}
+	workers := map[string]*subscription{}
+	defer func() {
+		for _, w := range workers {
+			w.close()
+		}
+	}()
+	var current map[string]config
 	var previousError string
-	var since string
 reload:
 	for {
 		data, err := os.ReadFile(path)
-		var next config
+		var next map[string]config
 		if err == nil {
 			next, err = readConfig(data)
 		}
-		current := r.live.Load()
+		if err == nil {
+			err = r.resolve(next, false)
+		}
 		if err != nil {
+			if r.health != nil {
+				r.health.valid.Store(false)
+			}
 			if err.Error() != previousError {
 				slog.Error("configuration rejected; waiting for a valid edit", "error", err)
 				previousError = err.Error()
@@ -188,38 +243,19 @@ reload:
 				slog.Info("configuration valid again")
 				previousError = ""
 			}
-			if current == nil || !reflect.DeepEqual(*current, next) {
-				// Destination-only changes apply to the next message on the open stream.
-				if current == nil || current.endpoint() != next.endpoint() {
-					if stop != nil {
-						stop()
-						<-done
-					}
-					if current == nil || current.Server != next.Server {
-						since = fmt.Sprint(time.Now().Unix())
-					}
-					r.config = next
-					r.live.Store(&next)
-					var sub context.Context
-					sub, stop = context.WithCancel(ctx)
-					done = make(chan struct{})
-					go func(worker relay, finished chan struct{}) {
-						defer close(finished)
-						worker.run(sub, ctx, &since)
-					}(r, done)
-				} else {
-					r.live.Store(&next)
-				}
-				slog.Info("configuration applied", "topics", len(next.Routes))
+			if !reflect.DeepEqual(current, next) {
+				r.apply(ctx, workers, next)
+				current = next
+				slog.Info("configuration applied", "servers", len(next))
+			}
+			if r.health != nil {
+				r.health.valid.Store(true)
 			}
 		}
 		for {
 			select {
 			case <-ctx.Done():
-				if stop != nil {
-					stop()
-					<-done
-				}
+
 				return
 			case event, ok := <-events:
 				if !ok {
@@ -310,6 +346,9 @@ func (r relay) stream(ctx, delivery context.Context, endpoint string, since *str
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("ntfy returned HTTP %d", resp.StatusCode)
 	}
+	if r.lastEvent != nil {
+		defer r.lastEvent.Store(0)
+	}
 	slog.Info("connected to ntfy", "topics", len(r.Routes))
 	scan := bufio.NewScanner(resp.Body)
 	scan.Buffer(nil, 4<<20)
@@ -319,6 +358,9 @@ func (r relay) stream(ctx, delivery context.Context, endpoint string, since *str
 		if json.Unmarshal(scan.Bytes(), &e) != nil {
 			slog.Warn("skipping malformed ntfy event")
 			continue
+		}
+		if r.lastEvent != nil && (e.Event == "open" || e.Event == "keepalive" || e.Event == "message") {
+			r.lastEvent.Store(time.Now().Unix())
 		}
 		if e.Event != "message" || e.ID == "" || e.ID == *since {
 			continue

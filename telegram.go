@@ -58,8 +58,15 @@ func (r relay) call(ctx context.Context, method string, payload any) (result, er
 }
 
 func (r relay) send(ctx context.Context, d destination, text string) error {
+	if d.Bot != "" || r.botURL == "" {
+		url, err := resolveBot(d.Bot)
+		if err != nil {
+			return err
+		}
+		r.botURL = url
+		d.Bot = ""
+	}
 	p := post{destination: d, Text: text}
-	p.Preview.Disabled = true
 	for attempt := 0; ; attempt++ {
 		res, err := r.call(ctx, "sendMessage", p)
 		if err == nil || attempt == 3 || (res.Code != 0 && res.Code != 429 && res.Code < 500) {
@@ -76,7 +83,7 @@ func (r relay) send(ctx context.Context, d destination, text string) error {
 	}
 }
 
-func (r relay) discover(ctx context.Context, out io.Writer) error {
+func (r relay) discover(ctx context.Context, out io.Writer, bot string) error {
 	res, err := r.call(ctx, "getUpdates", struct{}{})
 	if err != nil {
 		return err
@@ -98,7 +105,7 @@ func (r relay) discover(ctx context.Context, out io.Writer) error {
 			if m == nil {
 				continue
 			}
-			d := destination{Chat: fmt.Sprint(m.Chat.ID), Thread: m.Thread}
+			d := destination{Bot: bot, Chat: fmt.Sprint(m.Chat.ID), Thread: m.Thread}
 			if !seen[d] {
 				data, _ := json.Marshal(d)
 				fmt.Fprintln(out, string(data))

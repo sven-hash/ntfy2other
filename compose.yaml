@@ -4,21 +4,13 @@ services:
     user: "1000:1000"
     restart: unless-stopped
     read_only: true
-    env_file:
-      - path: .env
-        required: false
+    env_file: .env
     healthcheck:
       test: ["CMD", "/ntfy2other", "-healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
-    environment:
-      DB_PATH: ${DB_PATH:-/data/ntfy2other.db}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      NTFY_TOKEN: ${NTFY_TOKEN:-}
-    working_dir: /settings
     volumes:
       - "./config:/settings:ro"
       - "./data:/data"

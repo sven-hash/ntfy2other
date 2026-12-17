@@ -4,7 +4,7 @@ Forward live [ntfy](https://docs.ntfy.sh/subscribe/api/) notifications to Telegr
 
 ## Docker Compose
 
-With Docker running and Compose 2.24 or newer, create your local files once.
+With Docker Compose installed and Docker running, create your local files once.
 
 ```sh
 mkdir -p data
@@ -14,7 +14,7 @@ cp -n config/config.example.json config/config.json
 
 **Upgrading an existing installation** — create `./data` before running `docker compose up -d --build`. On Linux, if the directory belongs to a different user, run `sudo chown 1000:1000 ./data` and `sudo chmod 700 ./data` for this dedicated directory. Keep your existing configuration and tokens. The first run starts at the current time because earlier releases kept no durable cursor.
 
-Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. For the default tokens and log level, shell variables take precedence over `.env`. Compose passes the entire project `.env` file to the relay, so keep unrelated secrets elsewhere.
+Create a bot with [@BotFather](https://t.me/BotFather), grant it posting permissions and put its token in `.env` as `TELEGRAM_BOT_TOKEN`. Set `NTFY_TOKEN` only for protected topics. Compose requires the project `.env` file. Set values there directly. Exported shell variables do not override literal values in this file. Compose passes the entire project `.env` file to the relay, so keep unrelated secrets elsewhere.
 
 To find IDs, send a command in the target topic or post in the channel, then run
 

@@ -1,0 +1,37 @@
+# Local credentials and private routes
+.env
+.env.*
+!/.env.example
+/config/
+/config.json
+/config.json.*
+/secrets/
+*.key
+*.pem
+
+# Local Compose overrides
+/compose.override.yml
+/compose.override.yaml
+/docker-compose.override.yml
+/docker-compose.override.yaml
+
+# Go builds, tests and profiles
+/ntfy2other
+/ntfy2other.exe
+/ntfy2other-*
+/bin/
+/dist/
+*.test
+*.prof
+/coverage.out
+/coverage.html
+
+# Logs, editor backups and local settings
+*.log
+*.sw?
+*~
+*.bak
+*.orig
+.idea/
+.vscode/
+.DS_Store

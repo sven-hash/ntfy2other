@@ -1,0 +1,11 @@
+services:
+  ntfy2other:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env or your shell}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+    working_dir: /settings
+    volumes:
+      - "./config:/settings:ro"
